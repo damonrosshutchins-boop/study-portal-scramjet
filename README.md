@@ -20,8 +20,8 @@ GitHub Pages only serves static files, so the proxy is split in two:
 `boot.js` registers that worker, hands the controller the libcurl transport pointed at
 the Cloudflare relay, then opens `TARGET` in a full-window iframe. Because browsers
 stop an idle service worker after ~30 s and Scramjet keeps its frame routing table in
-memory, the page pings the worker every 15 s and probes the route before navigating;
-if the route is lost it restores it and retries once.
+memory, the page pings the worker every 15 s; if the portal does not appear it re-sends
+the controller handshake to restore the route and tries once more.
 
 `proxy-headers.js` gives outbound requests a consistent browser-shaped header set and
 drops proxy headers; `proxy-politeness.js` honours a `429`/`Retry-After` instead of

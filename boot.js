@@ -24,6 +24,7 @@ const ring = document.getElementById("ring");
 
 let controller;
 let frame;
+let registration;
 let keepalive;
 
 function say(text, detail) {
@@ -115,38 +116,17 @@ function pingWorker() {
   } catch { /* worker asleep */ }
 }
 
-let registration;
-let proxyPrefix;
-
 // Browsers stop an idle worker after ~30s and Scramjet keeps its frame routing
-// table in memory, so a restarted worker answers proxied navigations with the
-// static host's 404. A routed request is answered by the worker; a 404 comes
-// from Pages itself.
-async function probeRouting(prefix) {
+// table in memory, so a restarted worker has forgotten this page's prefix and
+// the next navigation would land on Pages' 404 instead of the proxy. Sending
+// the controller handshake again restores the prefix.
+function reestablish() {
   try {
-    const response = await fetch(new URL(prefix + "route-check", location.href).href, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(2500)
-    });
-    return response.status !== 404;
-  } catch {
-    return false;
+    if (typeof controller.setupMessagePort === "function") controller.setupMessagePort();
+    else pingWorker();
+  } catch (error) {
+    console.warn("[Study Portal] route handshake failed:", error);
   }
-}
-
-async function ensureRouting(prefix) {
-  if (await probeRouting(prefix)) return true;
-  for (let attempt = 0; attempt < 12; attempt++) {
-    try {
-      if (typeof controller.setupMessagePort === "function") controller.setupMessagePort();
-      else pingWorker();
-    } catch (error) {
-      console.warn("[Study Portal] route handshake failed:", error);
-    }
-    await new Promise(resolve => setTimeout(resolve, 250));
-    if (await probeRouting(prefix)) return true;
-  }
-  return false;
 }
 
 async function start() {
@@ -196,13 +176,9 @@ async function start() {
   if (typeof controller.wait === "function") {
     await timeout(controller.wait(), "Scramjet initialization (worker handshake, WebAssembly, storage)", 30000);
   }
-  proxyPrefix = controller.prefix || base + "scramjet/";
   keepalive = setInterval(pingWorker, KEEPALIVE_MS);
 
   say("Opening the portal…");
-  if (!await ensureRouting(proxyPrefix)) {
-    throw new Error("The proxy route is not active. Reload the page and try again.");
-  }
   // One handle per iframe, for the life of the page: Scramjet stamps the
   // routing prefix when the handle is made, and a second handle leaves requests
   // matching no frame ("No frame found for request").
@@ -210,13 +186,12 @@ async function start() {
   await timeout(Promise.resolve(frame.go(TARGET)), "Opening the portal");
   if (await waitForContent(30000)) { reveal(); return; }
 
-  // One recovery attempt: a route lost between the probe and the navigation
-  // shows up as the host's 404 page.
+  // One recovery attempt, for a route lost while the worker idled.
   say("Reconnecting the proxy route…");
-  if (await ensureRouting(proxyPrefix)) {
-    await timeout(Promise.resolve(frame.go(TARGET)), "Reopening the portal");
-    if (await waitForContent(25000)) { reveal(); return; }
-  }
+  reestablish();
+  await new Promise(resolve => setTimeout(resolve, 500));
+  await timeout(Promise.resolve(frame.go(TARGET)), "Reopening the portal");
+  if (await waitForContent(25000)) { reveal(); return; }
   throw new Error("The portal did not finish loading through the proxy.");
 }
 
