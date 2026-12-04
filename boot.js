@@ -109,6 +109,23 @@ function checkWorker(worker) {
   });
 }
 
+// An update installs a new worker under a page the older one is still driving.
+// Until the new worker claims the page, the registration already reports it as
+// active while the traffic still goes to the old one; handshaking with the
+// wrong worker puts the routes in a worker that never sees a request, and every
+// proxied asset falls through to Pages' 404. Wait for the takeover instead.
+function waitForClaim(ms = 8000) {
+  return new Promise(resolve => {
+    const done = () => {
+      navigator.serviceWorker.removeEventListener("controllerchange", done);
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    navigator.serviceWorker.addEventListener("controllerchange", done);
+  });
+}
+
 function pingWorker() {
   try {
     const worker = navigator.serviceWorker.controller || registration?.active;
@@ -138,10 +155,17 @@ async function start() {
   registration = await timeout(
     navigator.serviceWorker.register(asset("sw.js"), { scope: base, updateViaCache: "none" }),
     "Service-worker registration");
+  // Registering only starts the update check; awaiting it makes a new worker
+  // visible as `installing` here instead of landing mid-load.
+  await registration.update().catch(() => {});
   const pending = registration.installing || registration.waiting;
-  if (pending) await waitActivated(pending);
+  if (pending) {
+    const claimed = waitForClaim();
+    await waitActivated(pending);
+    await claimed;
+  }
   await timeout(navigator.serviceWorker.ready, "Service-worker activation");
-  const worker = registration.active || (await navigator.serviceWorker.getRegistration(base))?.active;
+  const worker = navigator.serviceWorker.controller || registration.active;
   if (!worker) throw new Error("The service worker is not active. Reload and try again.");
   await checkWorker(worker);
 

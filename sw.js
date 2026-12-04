@@ -77,5 +77,8 @@
   });
 
   self.addEventListener("install", () => self.skipWaiting());
+  // The page waits for this claim before it hands over its routes. Without it a
+  // page loaded by an older worker would keep sending requests to that worker,
+  // whose route table is gone, and every proxied asset would 404.
   self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
 })();
