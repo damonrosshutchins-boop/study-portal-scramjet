@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Study Portal</title>
+<meta name="theme-color" content="#0b0f14">
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0f14; overflow: hidden; }
+  #app { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+  #splash {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #0b0f14; color: #dbe6f2; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    transition: opacity .25s ease; z-index: 2; padding: 24px; text-align: center;
+  }
+  #splash[hidden] { display: none; }
+  #splash.fade { opacity: 0; pointer-events: none; }
+  .box { max-width: 32rem; display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  .ring {
+    width: 26px; height: 26px; border-radius: 50%;
+    border: 2px solid rgba(219, 230, 242, .25); border-top-color: #7fc4ff;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #status { margin: 0; }
+  #detail { margin: 0; font-size: 13px; color: #93a6bb; word-break: break-word; }
+  #detail[hidden] { display: none; }
+  #retry {
+    font: inherit; padding: 9px 18px; border-radius: 8px; border: 1px solid #2b3a4b;
+    background: #16202b; color: #dbe6f2; cursor: pointer;
+  }
+  #retry[hidden] { display: none; }
+  #retry:hover { background: #1d2a37; }
+</style>
+</head>
+<body>
+<iframe id="app" title="Study Portal" allow="fullscreen; autoplay; clipboard-write; clipboard-read; camera; microphone; display-capture"></iframe>
+<div id="splash" role="status" aria-live="polite">
+  <div class="box">
+    <div class="ring" id="ring"></div>
+    <p id="status">Starting the proxy…</p>
+    <p id="detail" hidden></p>
+    <button id="retry" type="button" hidden>Try again</button>
+  </div>
+</div>
+<script type="module" src="./boot.js"></script>
+</body>
+</html>
