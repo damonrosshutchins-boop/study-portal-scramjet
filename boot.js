@@ -12,6 +12,7 @@ const TARGET = "https://hv-51-81-224-132.duckdns.org/";
 const WISP = "wss://seuss-arcade-relay.damonrosshutchins.workers.dev/wisp/";
 const KEEPALIVE_MS = 15000;
 const MAX_STARTUP_MS = 20000;
+const RESTART_KEY = "study-portal-sw-restart";
 
 const base = new URL("./", import.meta.url).pathname;
 const asset = path => base + path;
@@ -26,6 +27,7 @@ let controller;
 let frame;
 let registration;
 let keepalive;
+let revealed = false;
 
 function say(text, detail) {
   statusLine.textContent = text;
@@ -66,7 +68,7 @@ function loadScript(src) {
   }), "Loading " + src);
 }
 
-function waitActivated(worker) {
+function waitActivated(worker, ms = 10000) {
   if (worker.state === "activated") return Promise.resolve();
   return timeout(new Promise(resolve => {
     const onChange = () => {
@@ -75,7 +77,7 @@ function waitActivated(worker) {
       resolve();
     };
     worker.addEventListener("statechange", onChange);
-  }), "Service-worker activation", 10000);
+  }), "Service-worker activation", ms);
 }
 
 // A worker that swallowed an importScripts error installs fine but cannot
@@ -109,20 +111,19 @@ function checkWorker(worker) {
   });
 }
 
-// An update installs a new worker under a page the older one is still driving.
-// Until the new worker claims the page, the registration already reports it as
-// active while the traffic still goes to the old one; handshaking with the
-// wrong worker puts the routes in a worker that never sees a request, and every
-// proxied asset falls through to Pages' 404. Wait for the takeover instead.
-function waitForClaim(ms = 8000) {
-  return new Promise(resolve => {
-    const done = () => {
-      navigator.serviceWorker.removeEventListener("controllerchange", done);
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    navigator.serviceWorker.addEventListener("controllerchange", done);
+// An update installs a new worker while an older one is still driving the page,
+// and the registration reports the new one as active before it serves anything.
+// Handing the routes to the wrong worker leaves them in a worker that never sees
+// a request, so the page routes through whichever worker controls it; if that
+// worker is then replaced, the page restarts instead of 404ing every asset.
+function watchForTakeover() {
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (revealed) return;
+    const last = Number(sessionStorage.getItem(RESTART_KEY) || 0);
+    if (Date.now() - last < 15000) return;
+    sessionStorage.setItem(RESTART_KEY, String(Date.now()));
+    document.getElementById("app")?.remove();
+    location.reload();
   });
 }
 
@@ -158,16 +159,16 @@ async function start() {
   // Registering only starts the update check; awaiting it makes a new worker
   // visible as `installing` here instead of landing mid-load.
   await registration.update().catch(() => {});
+  // A worker installed by an update cannot replace the page that is still open,
+  // so it stays waiting and controlling the load through it here would only
+  // stall: give it a moment, then use whatever worker already controls the page.
   const pending = registration.installing || registration.waiting;
-  if (pending) {
-    const claimed = waitForClaim();
-    await waitActivated(pending);
-    await claimed;
-  }
+  if (pending) await waitActivated(pending, 4000).catch(() => {});
   await timeout(navigator.serviceWorker.ready, "Service-worker activation");
   const worker = navigator.serviceWorker.controller || registration.active;
   if (!worker) throw new Error("The service worker is not active. Reload and try again.");
   await checkWorker(worker);
+  watchForTakeover();
 
   say("Loading the proxy…");
   for (const src of [
@@ -245,6 +246,7 @@ async function waitForContent(ms) {
 }
 
 function reveal() {
+  revealed = true;
   say("Ready");
   splash.classList.add("fade");
   setTimeout(() => { splash.hidden = true; }, 250);

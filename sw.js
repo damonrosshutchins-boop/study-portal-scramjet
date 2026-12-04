@@ -77,8 +77,9 @@
   });
 
   self.addEventListener("install", () => self.skipWaiting());
-  // The page waits for this claim before it hands over its routes. Without it a
-  // page loaded by an older worker would keep sending requests to that worker,
-  // whose route table is gone, and every proxied asset would 404.
+  // Claiming moves this worker in front of pages the previous one was serving.
+  // The page follows the takeover: it routes through whichever worker controls
+  // it, and restarts once if this claim lands after its handshake. Without that
+  // the routes stay with the replaced worker and every proxied asset 404s.
   self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
 })();
