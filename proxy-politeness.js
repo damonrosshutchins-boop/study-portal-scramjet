@@ -11,12 +11,21 @@
 // What this deliberately does not do: forge clearance cookies, solve or dodge a
 // challenge, rotate identities, or retry a 401/403 refusal the host meant. A
 // refusal is answered by the destination and shown as such.
+//
+// It also retries one connection failure. A tunnel that is suspended (a page
+// coming back from sleep, a socket the browser parked) rejects the requests in
+// flight with libcurl's connect error, which Scramjet turns into a 500 for
+// whatever happened to be in flight. The socket is gone, not the destination, so
+// asking once more over the transport's next connection is an ordinary answer.
 const RETRY_STATUS = new Set([429, 503]);
 const SAFE_METHODS = new Set(["GET", "HEAD"]);
 const DEFAULT_ATTEMPTS = 3; // the first try plus two retries
 const DEFAULT_BUDGET_MS = 8000; // longer than this and the page has moved on
 const FLOOR_MS = 500;
 const JITTER_MS = 400;
+const CONNECT_FAILURES = new Set([7]); // CURLE_COULDNT_CONNECT
+const CONNECT_PAUSE_MS = 300; // let the transport reopen before asking again
+const ERROR_CODE = /failed with error code (\d+)/i;
 
 // `request()` resolves with libcurl's raw header pairs, not a Headers object, so
 // read both shapes rather than assuming one.
@@ -45,6 +54,18 @@ function retryAfterMs(headers) {
   return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0;
 }
 
+// libcurl rejects with a TypeError carrying the numeric code ("Request failed
+// with error code 7: Could not connect to server") and with a DOMException on
+// abort. An abort is what the caller asked for and is never retried.
+function isAbort(error, signal) {
+  return Boolean(signal && signal.aborted) || Boolean(error && error.name === "AbortError");
+}
+
+function isConnectFailure(error) {
+  const match = ERROR_CODE.exec(String((error && error.message) || ""));
+  return Boolean(match) && CONNECT_FAILURES.has(Number(match[1]));
+}
+
 function abortError() {
   return typeof DOMException === "function"
     ? new DOMException("The operation was aborted.", "AbortError")
@@ -68,8 +89,20 @@ export function politeTransport(Base, { attempts = DEFAULT_ATTEMPTS, budgetMs = 
     async request(remote, method, body, headers, signal) {
       const safe = SAFE_METHODS.has(String(method || "GET").toUpperCase());
       let tried = 1;
+      let reconnected = false;
       for (;;) {
-        const response = await super.request(remote, method, body, headers, signal);
+        let response;
+        try {
+          response = await super.request(remote, method, body, headers, signal);
+        } catch (error) {
+          // A POST may already have reached the destination and an abort was
+          // asked for, so only a safe method gets the second connection, once.
+          const retryable = safe && !reconnected && isConnectFailure(error) && !isAbort(error, signal);
+          if (!retryable) throw error;
+          reconnected = true;
+          await sleep(CONNECT_PAUSE_MS, signal);
+          continue;
+        }
         if (!safe || tried >= attempts || !RETRY_STATUS.has(response.status)) return response;
         const asked = retryAfterMs(response.headers);
         // A host asking for longer than the page can wait is answering, not
