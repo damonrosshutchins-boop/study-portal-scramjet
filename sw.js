@@ -1,5 +1,8 @@
 // Service-worker bootstrap. Scramjet's controller worker does the actual
 // rewriting; this shell only loads it and routes what it claims.
+//
+// This file's own bytes key the browser's update check: a change here is what
+// makes a returning page install a newer worker, so it stays small and stable.
 (() => {
   const root = new URL("./", self.location.href);
   const controllerUrl = new URL("controller/controller.sw.js", root).href;
