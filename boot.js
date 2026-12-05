@@ -6,7 +6,7 @@
 // moving parts: the service worker that intercepts the proxied traffic, the
 // controller that tells it how to rewrite, and a transport that carries bytes.
 import { browserLikeTransport } from "./proxy-headers.js";
-import { politeTransport } from "./proxy-politeness.js?v=4";
+import { politeTransport } from "./proxy-politeness.js?v=5";
 
 const TARGET = "https://hv-51-81-224-132.duckdns.org/";
 const WISP = "wss://seuss-arcade-relay.damonrosshutchins.workers.dev/wisp/";
@@ -141,6 +141,20 @@ function forgetRelay(api) {
   }
 }
 
+// Dropping the tunnel is not enough on its own. libcurl caches the origin's TCP
+// connection inside its session and never hears that the socket under it died,
+// so the retry would keep writing into the same dead connection. A fresh session
+// starts with an empty connection cache and dials again through the new tunnel.
+function evictRelay(api, client) {
+  forgetRelay(api);
+  const session = client?.session;
+  if (!session) return;
+  const Session = session.constructor;
+  try { session.close(); } catch { /* already closed */ }
+  try { client.session = new Session({ proxy: client.proxy }); }
+  catch { /* transport is shutting down */ }
+}
+
 function pingWorker() {
   try {
     const worker = navigator.serviceWorker.controller || registration?.active;
@@ -199,7 +213,7 @@ async function start() {
   const LibcurlClient = transportModule.default;
   if (typeof LibcurlClient !== "function") throw new Error("The transport module did not export a client.");
   const Transport = politeTransport(browserLikeTransport(LibcurlClient), {
-    dropRelay: () => forgetRelay(transportModule.libcurl)
+    evictRelay: client => evictRelay(transportModule.libcurl, client)
   });
   const transport = new Transport({ wisp: WISP });
 

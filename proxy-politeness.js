@@ -92,13 +92,13 @@ function sleep(ms, signal) {
   });
 }
 
-// `dropRelay` is supplied by the page: it removes the relay's entry from
-// libcurl's tunnel registry and closes the socket, so the retry dials a new one.
+// `evictRelay` is supplied by the page: it drops the relay's tunnel and the
+// session that cached connections through it, so the retry dials a new socket.
 export function politeTransport(Base, {
   attempts = DEFAULT_ATTEMPTS,
   budgetMs = DEFAULT_BUDGET_MS,
   watchdogMs = DEFAULT_WATCHDOG_MS,
-  dropRelay = () => {}
+  evictRelay = () => {}
 } = {}) {
   return class PoliteTransport extends Base {
     async request(remote, method, body, headers, signal) {
@@ -119,9 +119,9 @@ export function politeTransport(Base, {
           response = await super.request(remote, method, body, headers, attempt.signal);
         } catch (error) {
           const aborted = Boolean(signal && signal.aborted);
-          // A relay that stopped answering is torn out of the registry whatever
-          // happens next: leaving it registered wedges every later request too.
-          if (timedOut || isRelayFailure(error)) dropRelay();
+          // A relay that stopped answering is evicted whatever happens next:
+          // leaving it in place wedges every later request too.
+          if (timedOut || isRelayFailure(error)) evictRelay(this);
           // A POST may already have reached the destination and an abort was
           // asked for, so only a first-try safe method is asked again.
           const retryable = safe && tried === 1 && !aborted && (timedOut || isRelayFailure(error));
