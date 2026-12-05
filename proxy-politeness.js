@@ -16,11 +16,14 @@
 // not a clean connect error: a relay socket that stopped answering leaves the
 // request in flight for minutes, and libcurl only reports it when the page is
 // torn down. So the trigger is time, not an error code: every attempt runs under
-// a watchdog, and an attempt that overruns it is aborted, the relay's tunnel is
-// dropped from libcurl's registry, and the request is asked once more. Dropping
-// the connection is the part that matters. libcurl keeps one tunnel per relay
-// URL in a module-level table, so a retry on its own just queues another request
-// behind the same dead socket.
+// a watchdog, and an attempt that overruns it is abandoned, the relay's tunnel
+// and the session that cached connections through it are evicted, and the
+// request is asked once more on the new session. Dropping both is what matters.
+// libcurl keeps one tunnel per relay URL in a module-level table and reuses the
+// origin's TCP connection from its session, so a retry on its own just writes
+// into the same dead socket. The overrunning attempt is left to settle rather
+// than aborted: aborting it was seen to leave the replacement session unable to
+// serve requests at all.
 const RETRY_STATUS = new Set([429, 503]);
 const SAFE_METHODS = new Set(["GET", "HEAD"]);
 const DEFAULT_ATTEMPTS = 3; // the first try plus two retries
@@ -80,6 +83,11 @@ function timeoutError(remote, ms) {
   return new TypeError("Request \"" + href + "\" timed out after " + ms + " ms");
 }
 
+// Rejection used only to stop waiting for an attempt, not to cancel it.
+function stalledError() {
+  return new Error("attempt watchdog expired");
+}
+
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(abortError()); return; }
@@ -107,16 +115,24 @@ export function politeTransport(Base, {
       // same budget as a rate-limit pause instead of adding its own.
       let tried = 1;
       for (;;) {
-        // Each attempt gets its own controller so the watchdog can end a request
-        // the caller still wants; the caller's abort is forwarded into it.
+        // Each attempt gets its own controller so a caller's abort still reaches
+        // libcurl. The watchdog deliberately does not use it: it only stops the
+        // wait, because aborting the attempt was what wedged the retry.
         const attempt = new AbortController();
         const forwardAbort = () => attempt.abort();
         let timedOut = false;
-        const watchdog = setTimeout(() => { timedOut = true; attempt.abort(); }, watchdogMs);
+        let watchdog;
+        const expiry = new Promise((_, reject) => {
+          watchdog = setTimeout(() => { timedOut = true; reject(stalledError()); }, watchdogMs);
+        });
         let response;
         try {
           signal?.addEventListener?.("abort", forwardAbort, { once: true });
-          response = await super.request(remote, method, body, headers, attempt.signal);
+          const pending = super.request(remote, method, body, headers, attempt.signal);
+          // An abandoned attempt still settles (or does not) on its own; its
+          // rejection is not this request's business any more.
+          pending.catch(() => {});
+          response = await Promise.race([pending, expiry]);
         } catch (error) {
           const aborted = Boolean(signal && signal.aborted);
           const dead = timedOut || isRelayFailure(error);
@@ -127,14 +143,14 @@ export function politeTransport(Base, {
             // A relay that stopped answering is evicted whatever happens next:
             // leaving it in place wedges every later request too.
             if (dead) evictRelay(this);
-            // Our own abort means the relay overran the watchdog, not that the
-            // caller changed its mind, so report it as the timeout it was.
+            // The watchdog only stopped our wait; report it as the timeout it
+            // was rather than as the internal rejection that ended the race.
             throw timedOut && !aborted ? timeoutError(remote, watchdogMs) : error;
           }
           tried++;
-          // The pause is not just politeness: aborting a request tears it down
-          // inside wasm, and evicting the session while that teardown is still
-          // running is what faulted the runtime in testing.
+          // Give the relay socket a moment to finish closing before the new
+          // session dials, then evict: dropping the tunnel alone leaves the dead
+          // TCP connection cached in the session and the retry reuses it.
           await sleep(RELAY_PAUSE_MS, signal);
           evictRelay(this);
           continue;
