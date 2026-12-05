@@ -6,7 +6,7 @@
 // moving parts: the service worker that intercepts the proxied traffic, the
 // controller that tells it how to rewrite, and a transport that carries bytes.
 import { browserLikeTransport } from "./proxy-headers.js";
-import { politeTransport } from "./proxy-politeness.js?v=2";
+import { politeTransport } from "./proxy-politeness.js?v=3";
 
 const TARGET = "https://hv-51-81-224-132.duckdns.org/";
 const WISP = "wss://seuss-arcade-relay.damonrosshutchins.workers.dev/wisp/";

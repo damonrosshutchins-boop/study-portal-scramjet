@@ -24,7 +24,7 @@ const DEFAULT_BUDGET_MS = 8000; // longer than this and the page has moved on
 const FLOOR_MS = 500;
 const JITTER_MS = 400;
 const CONNECT_FAILURES = new Set([7]); // CURLE_COULDNT_CONNECT
-const CONNECT_PAUSE_MS = 300; // let the transport reopen before asking again
+const CONNECT_PAUSE_MS = 300; // a wake-up hedge; libcurl dials only when asked again
 const ERROR_CODE = /failed with error code (\d+)/i;
 
 // `request()` resolves with libcurl's raw header pairs, not a Headers object, so
@@ -88,18 +88,22 @@ export function politeTransport(Base, { attempts = DEFAULT_ATTEMPTS, budgetMs = 
   return class PoliteTransport extends Base {
     async request(remote, method, body, headers, signal) {
       const safe = SAFE_METHODS.has(String(method || "GET").toUpperCase());
+      // One counter for every extra attempt, so a connect failure spends the
+      // same budget as a rate-limit pause instead of adding its own.
       let tried = 1;
-      let reconnected = false;
       for (;;) {
         let response;
         try {
           response = await super.request(remote, method, body, headers, signal);
         } catch (error) {
           // A POST may already have reached the destination and an abort was
-          // asked for, so only a safe method gets the second connection, once.
-          const retryable = safe && !reconnected && isConnectFailure(error) && !isAbort(error, signal);
+          // asked for, so only a first-try safe method is asked again. No
+          // reconnect is scheduled: libcurl dials lazily, so the retried
+          // request opens the new socket, and the pause only gives a suspended
+          // page a moment to wake before it is asked again.
+          const retryable = safe && tried === 1 && isConnectFailure(error) && !isAbort(error, signal);
           if (!retryable) throw error;
-          reconnected = true;
+          tried++;
           await sleep(CONNECT_PAUSE_MS, signal);
           continue;
         }
