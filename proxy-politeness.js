@@ -119,19 +119,24 @@ export function politeTransport(Base, {
           response = await super.request(remote, method, body, headers, attempt.signal);
         } catch (error) {
           const aborted = Boolean(signal && signal.aborted);
-          // A relay that stopped answering is evicted whatever happens next:
-          // leaving it in place wedges every later request too.
-          if (timedOut || isRelayFailure(error)) evictRelay(this);
+          const dead = timedOut || isRelayFailure(error);
           // A POST may already have reached the destination and an abort was
           // asked for, so only a first-try safe method is asked again.
-          const retryable = safe && tried === 1 && !aborted && (timedOut || isRelayFailure(error));
+          const retryable = safe && tried === 1 && !aborted && dead;
           if (!retryable) {
+            // A relay that stopped answering is evicted whatever happens next:
+            // leaving it in place wedges every later request too.
+            if (dead) evictRelay(this);
             // Our own abort means the relay overran the watchdog, not that the
             // caller changed its mind, so report it as the timeout it was.
             throw timedOut && !aborted ? timeoutError(remote, watchdogMs) : error;
           }
           tried++;
+          // The pause is not just politeness: aborting a request tears it down
+          // inside wasm, and evicting the session while that teardown is still
+          // running is what faulted the runtime in testing.
           await sleep(RELAY_PAUSE_MS, signal);
+          evictRelay(this);
           continue;
         } finally {
           clearTimeout(watchdog);
