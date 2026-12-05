@@ -6499,5 +6499,6 @@ var LibcurlClient = class {
 };
 export {
   LibcurlClient,
-  LibcurlClient as default
+  LibcurlClient as default,
+  libcurl
 };

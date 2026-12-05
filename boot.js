@@ -6,7 +6,7 @@
 // moving parts: the service worker that intercepts the proxied traffic, the
 // controller that tells it how to rewrite, and a transport that carries bytes.
 import { browserLikeTransport } from "./proxy-headers.js";
-import { politeTransport } from "./proxy-politeness.js?v=3";
+import { politeTransport } from "./proxy-politeness.js?v=4";
 
 const TARGET = "https://hv-51-81-224-132.duckdns.org/";
 const WISP = "wss://seuss-arcade-relay.damonrosshutchins.workers.dev/wisp/";
@@ -127,6 +127,20 @@ function watchForTakeover() {
   });
 }
 
+// libcurl keeps one tunnel per relay URL in a module-level registry, so a socket
+// that stopped answering is handed to every later request. Removing the entry
+// and closing the socket is what lets the retry dial a fresh connection; without
+// it the retry only queues behind the same dead tunnel.
+function forgetRelay(api) {
+  const registry = api?.wisp?.wisp_connections;
+  if (!registry) return;
+  for (const key of Object.keys(registry)) {
+    const connection = registry[key];
+    delete registry[key];
+    try { connection?.ws?.close(); } catch { /* socket already gone */ }
+  }
+}
+
 function pingWorker() {
   try {
     const worker = navigator.serviceWorker.controller || registration?.active;
@@ -181,10 +195,12 @@ async function start() {
   }
 
   say("Connecting to the relay…");
-  const transportModule = await timeout(import(asset("libcurl/index.js")), "Loading the transport");
+  const transportModule = await timeout(import(asset("libcurl/index.js") + "?v=2"), "Loading the transport");
   const LibcurlClient = transportModule.default;
   if (typeof LibcurlClient !== "function") throw new Error("The transport module did not export a client.");
-  const Transport = politeTransport(browserLikeTransport(LibcurlClient));
+  const Transport = politeTransport(browserLikeTransport(LibcurlClient), {
+    dropRelay: () => forgetRelay(transportModule.libcurl)
+  });
   const transport = new Transport({ wisp: WISP });
 
   say("Starting Scramjet…");

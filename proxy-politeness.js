@@ -12,19 +12,26 @@
 // challenge, rotate identities, or retry a 401/403 refusal the host meant. A
 // refusal is answered by the destination and shown as such.
 //
-// It also retries one connection failure. A tunnel that is suspended (a page
-// coming back from sleep, a socket the browser parked) rejects the requests in
-// flight with libcurl's connect error, which Scramjet turns into a 500 for
-// whatever happened to be in flight. The socket is gone, not the destination, so
-// asking once more over the transport's next connection is an ordinary answer.
+// It also recovers from one dead relay. The failure this page actually meets is
+// not a clean connect error: a relay socket that stopped answering leaves the
+// request in flight for minutes, and libcurl only reports it when the page is
+// torn down. So the trigger is time, not an error code: every attempt runs under
+// a watchdog, and an attempt that overruns it is aborted, the relay's tunnel is
+// dropped from libcurl's registry, and the request is asked once more. Dropping
+// the connection is the part that matters. libcurl keeps one tunnel per relay
+// URL in a module-level table, so a retry on its own just queues another request
+// behind the same dead socket.
 const RETRY_STATUS = new Set([429, 503]);
 const SAFE_METHODS = new Set(["GET", "HEAD"]);
 const DEFAULT_ATTEMPTS = 3; // the first try plus two retries
 const DEFAULT_BUDGET_MS = 8000; // longer than this and the page has moved on
+const DEFAULT_WATCHDOG_MS = 8000; // headers by now, or the relay is presumed dead
 const FLOOR_MS = 500;
 const JITTER_MS = 400;
-const CONNECT_FAILURES = new Set([7]); // CURLE_COULDNT_CONNECT
-const CONNECT_PAUSE_MS = 300; // a wake-up hedge; libcurl dials only when asked again
+// A dead socket sometimes reports early instead of going quiet: 7 is a refused
+// connect, 55 a send to a peer that is gone, 56 a read from one. Same death.
+const RELAY_FAILURES = new Set([7, 55, 56]);
+const RELAY_PAUSE_MS = 300; // let the closed socket finish tearing down
 const ERROR_CODE = /failed with error code (\d+)/i;
 
 // `request()` resolves with libcurl's raw header pairs, not a Headers object, so
@@ -56,20 +63,21 @@ function retryAfterMs(headers) {
 
 // libcurl rejects with a TypeError carrying the numeric code ("Request failed
 // with error code 7: Could not connect to server") and with a DOMException on
-// abort. An abort is what the caller asked for and is never retried.
-function isAbort(error, signal) {
-  return Boolean(signal && signal.aborted) || Boolean(error && error.name === "AbortError");
-}
-
-function isConnectFailure(error) {
+// abort. An abort the caller asked for is never retried.
+function isRelayFailure(error) {
   const match = ERROR_CODE.exec(String((error && error.message) || ""));
-  return Boolean(match) && CONNECT_FAILURES.has(Number(match[1]));
+  return Boolean(match) && RELAY_FAILURES.has(Number(match[1]));
 }
 
 function abortError() {
   return typeof DOMException === "function"
     ? new DOMException("The operation was aborted.", "AbortError")
     : Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+}
+
+function timeoutError(remote, ms) {
+  const href = (remote && remote.href) || String(remote);
+  return new TypeError("Request \"" + href + "\" timed out after " + ms + " ms");
 }
 
 function sleep(ms, signal) {
@@ -84,28 +92,50 @@ function sleep(ms, signal) {
   });
 }
 
-export function politeTransport(Base, { attempts = DEFAULT_ATTEMPTS, budgetMs = DEFAULT_BUDGET_MS } = {}) {
+// `dropRelay` is supplied by the page: it removes the relay's entry from
+// libcurl's tunnel registry and closes the socket, so the retry dials a new one.
+export function politeTransport(Base, {
+  attempts = DEFAULT_ATTEMPTS,
+  budgetMs = DEFAULT_BUDGET_MS,
+  watchdogMs = DEFAULT_WATCHDOG_MS,
+  dropRelay = () => {}
+} = {}) {
   return class PoliteTransport extends Base {
     async request(remote, method, body, headers, signal) {
       const safe = SAFE_METHODS.has(String(method || "GET").toUpperCase());
-      // One counter for every extra attempt, so a connect failure spends the
+      // One counter for every extra attempt, so a watchdog expiry spends the
       // same budget as a rate-limit pause instead of adding its own.
       let tried = 1;
       for (;;) {
+        // Each attempt gets its own controller so the watchdog can end a request
+        // the caller still wants; the caller's abort is forwarded into it.
+        const attempt = new AbortController();
+        const forwardAbort = () => attempt.abort();
+        let timedOut = false;
+        const watchdog = setTimeout(() => { timedOut = true; attempt.abort(); }, watchdogMs);
         let response;
         try {
-          response = await super.request(remote, method, body, headers, signal);
+          signal?.addEventListener?.("abort", forwardAbort, { once: true });
+          response = await super.request(remote, method, body, headers, attempt.signal);
         } catch (error) {
+          const aborted = Boolean(signal && signal.aborted);
+          // A relay that stopped answering is torn out of the registry whatever
+          // happens next: leaving it registered wedges every later request too.
+          if (timedOut || isRelayFailure(error)) dropRelay();
           // A POST may already have reached the destination and an abort was
-          // asked for, so only a first-try safe method is asked again. No
-          // reconnect is scheduled: libcurl dials lazily, so the retried
-          // request opens the new socket, and the pause only gives a suspended
-          // page a moment to wake before it is asked again.
-          const retryable = safe && tried === 1 && isConnectFailure(error) && !isAbort(error, signal);
-          if (!retryable) throw error;
+          // asked for, so only a first-try safe method is asked again.
+          const retryable = safe && tried === 1 && !aborted && (timedOut || isRelayFailure(error));
+          if (!retryable) {
+            // Our own abort means the relay overran the watchdog, not that the
+            // caller changed its mind, so report it as the timeout it was.
+            throw timedOut && !aborted ? timeoutError(remote, watchdogMs) : error;
+          }
           tried++;
-          await sleep(CONNECT_PAUSE_MS, signal);
+          await sleep(RELAY_PAUSE_MS, signal);
           continue;
+        } finally {
+          clearTimeout(watchdog);
+          signal?.removeEventListener?.("abort", forwardAbort);
         }
         if (!safe || tried >= attempts || !RETRY_STATUS.has(response.status)) return response;
         const asked = retryAfterMs(response.headers);
