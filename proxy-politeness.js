@@ -23,7 +23,8 @@
 // origin's TCP connection from its session, so a retry on its own just writes
 // into the same dead socket. The overrunning attempt is left to settle rather
 // than aborted: aborting it was seen to leave the replacement session unable to
-// serve requests at all.
+// serve requests at all. If the retry dies too, the page is told, because at that
+// point the only thing that reliably clears the tunnel is rebuilding the page.
 const RETRY_STATUS = new Set([429, 503]);
 const SAFE_METHODS = new Set(["GET", "HEAD"]);
 const DEFAULT_ATTEMPTS = 3; // the first try plus two retries
@@ -106,7 +107,8 @@ export function politeTransport(Base, {
   attempts = DEFAULT_ATTEMPTS,
   budgetMs = DEFAULT_BUDGET_MS,
   watchdogMs = DEFAULT_WATCHDOG_MS,
-  evictRelay = () => {}
+  evictRelay = () => {},
+  onStall = () => {}
 } = {}) {
   return class PoliteTransport extends Base {
     async request(remote, method, body, headers, signal) {
@@ -143,6 +145,10 @@ export function politeTransport(Base, {
             // A relay that stopped answering is evicted whatever happens next:
             // leaving it in place wedges every later request too.
             if (dead) evictRelay(this);
+            // The retry died as well, so the tunnel cannot be repaired from
+            // here. The page decides what a fresh start means; the error still
+            // goes to the caller in case it does nothing.
+            if (dead && !aborted) onStall();
             // The watchdog only stopped our wait; report it as the timeout it
             // was rather than as the internal rejection that ended the race.
             throw timedOut && !aborted ? timeoutError(remote, watchdogMs) : error;

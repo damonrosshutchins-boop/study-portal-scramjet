@@ -6,7 +6,7 @@
 // moving parts: the service worker that intercepts the proxied traffic, the
 // controller that tells it how to rewrite, and a transport that carries bytes.
 import { browserLikeTransport } from "./proxy-headers.js";
-import { politeTransport } from "./proxy-politeness.js?v=9";
+import { politeTransport } from "./proxy-politeness.js?v=10";
 
 const TARGET = "https://hv-51-81-224-132.duckdns.org/";
 const WISP = "wss://seuss-arcade-relay.damonrosshutchins.workers.dev/wisp/";
@@ -154,21 +154,26 @@ let lastEviction = 0;
 function evictRelay(api, client) {
   forgetRelay(api);
   const session = client?.session;
-  if (!session || Date.now() - lastEviction < 2000) {
-    console.info("[Study Portal] evict skipped", { hadSession: !!session });
-    return;
-  }
+  if (!session || Date.now() - lastEviction < 2000) return;
   lastEviction = Date.now();
-  let swapped = false;
   try { clearInterval(session.event_loop); session.event_loop = null; } catch { /* already stopped */ }
-  try { client.session = new session.constructor({ proxy: client.proxy }); swapped = true; }
-  catch (error) { console.warn("[Study Portal] evict failed", error); }
-  console.info("[Study Portal] evict", {
-    ctor: session.constructor?.name,
-    swapped,
-    oldPtr: !!session.session_ptr,
-    newPtr: !!client.session?.session_ptr
-  });
+  try { client.session = new session.constructor({ proxy: client.proxy }); }
+  catch { /* transport is shutting down */ }
+}
+
+// The retry above is the repair; this is the reset. Once a request has been
+// abandoned mid-flight, libcurl's socket layer stops serving the replacement
+// session, so the only thing that reliably clears the relay is starting the page
+// over. One automatic restart a minute, then the page stays put and reports the
+// failure instead of reloading in a loop.
+const STALL_KEY = "study-portal-stall";
+function restartAfterStall() {
+  const last = Number(sessionStorage.getItem(STALL_KEY) || 0);
+  if (Date.now() - last < 60000) return;
+  sessionStorage.setItem(STALL_KEY, String(Date.now()));
+  say("Reconnecting the relay…", "The tunnel stopped answering; restarting the portal.");
+  document.getElementById("app")?.remove();
+  setTimeout(() => location.reload(), 50);
 }
 
 function pingWorker() {
@@ -229,7 +234,8 @@ async function start() {
   const LibcurlClient = transportModule.default;
   if (typeof LibcurlClient !== "function") throw new Error("The transport module did not export a client.");
   const Transport = politeTransport(browserLikeTransport(LibcurlClient), {
-    evictRelay: client => evictRelay(transportModule.libcurl, client)
+    evictRelay: client => evictRelay(transportModule.libcurl, client),
+    onStall: restartAfterStall
   });
   const transport = new Transport({ wisp: WISP });
 
