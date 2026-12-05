@@ -6,7 +6,7 @@
 // moving parts: the service worker that intercepts the proxied traffic, the
 // controller that tells it how to rewrite, and a transport that carries bytes.
 import { browserLikeTransport } from "./proxy-headers.js";
-import { politeTransport } from "./proxy-politeness.js?v=5";
+import { politeTransport } from "./proxy-politeness.js?v=6";
 
 const TARGET = "https://hv-51-81-224-132.duckdns.org/";
 const WISP = "wss://seuss-arcade-relay.damonrosshutchins.workers.dev/wisp/";
@@ -145,13 +145,19 @@ function forgetRelay(api) {
 // connection inside its session and never hears that the socket under it died,
 // so the retry would keep writing into the same dead connection. A fresh session
 // starts with an empty connection cache and dials again through the new tunnel.
+// The old session is abandoned rather than closed: its close() runs on a timer,
+// empties the session pointer, and leaves the 0 ms event loop calling into wasm
+// with nothing, which faults the whole runtime. Its loop is stopped here and its
+// requests are settled by their own watchdogs. A burst of requests that all
+// notice the same dead relay shares one eviction instead of stacking sessions.
+let lastEviction = 0;
 function evictRelay(api, client) {
   forgetRelay(api);
   const session = client?.session;
-  if (!session) return;
-  const Session = session.constructor;
-  try { session.close(); } catch { /* already closed */ }
-  try { client.session = new Session({ proxy: client.proxy }); }
+  if (!session || Date.now() - lastEviction < 2000) return;
+  lastEviction = Date.now();
+  try { clearInterval(session.event_loop); session.event_loop = null; } catch { /* already stopped */ }
+  try { client.session = new session.constructor({ proxy: client.proxy }); }
   catch { /* transport is shutting down */ }
 }
 
