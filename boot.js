@@ -6,7 +6,7 @@
 // moving parts: the service worker that intercepts the proxied traffic, the
 // controller that tells it how to rewrite, and a transport that carries bytes.
 import { browserLikeTransport } from "./proxy-headers.js";
-import { politeTransport } from "./proxy-politeness.js?v=8";
+import { politeTransport } from "./proxy-politeness.js?v=9";
 
 const TARGET = "https://hv-51-81-224-132.duckdns.org/";
 const WISP = "wss://seuss-arcade-relay.damonrosshutchins.workers.dev/wisp/";
@@ -154,11 +154,21 @@ let lastEviction = 0;
 function evictRelay(api, client) {
   forgetRelay(api);
   const session = client?.session;
-  if (!session || Date.now() - lastEviction < 2000) return;
+  if (!session || Date.now() - lastEviction < 2000) {
+    console.info("[Study Portal] evict skipped", { hadSession: !!session });
+    return;
+  }
   lastEviction = Date.now();
+  let swapped = false;
   try { clearInterval(session.event_loop); session.event_loop = null; } catch { /* already stopped */ }
-  try { client.session = new session.constructor({ proxy: client.proxy }); }
-  catch { /* transport is shutting down */ }
+  try { client.session = new session.constructor({ proxy: client.proxy }); swapped = true; }
+  catch (error) { console.warn("[Study Portal] evict failed", error); }
+  console.info("[Study Portal] evict", {
+    ctor: session.constructor?.name,
+    swapped,
+    oldPtr: !!session.session_ptr,
+    newPtr: !!client.session?.session_ptr
+  });
 }
 
 function pingWorker() {
